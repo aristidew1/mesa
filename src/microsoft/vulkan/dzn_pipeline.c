@@ -427,6 +427,113 @@ struct dzn_nir_options {
    const nir_shader_compiler_options *nir_opts;
 };
 
+/* x86sim: colour outputs converted to UNORM rounded to the nearest value, as Vulkan says conversions "should"
+ * (Conversion from Floating-Point to Normalized Fixed-Point) and as Apple's GPUs and lavapipe do. Direct3D 12 allows
+ * 0.6 ULP of error there, and NVIDIA's hardware uses it: through WSL on an RTX 5070 Ti, 0.5 is written to an 8-bit
+ * channel as 127 (lavapipe and Apple: 128) and fractions of up to ~0.57 round down. Where a colour attachment of an
+ * up-to-16-bit UNORM format is written without blending or a logic op, the fragment shader rounds each channel itself
+ * (saturate, times the channel's maximum, round to even, divided by it), so the hardware's conversion only sees values
+ * within a few ULPs of an integer. Blending is left alone: it happens after the shader, before the conversion.
+ * max[rt][c] is 2^bits - 1 for a channel rounded, 0 for one left alone. DZN_UNORM_ROUNDING=false turns it off. */
+struct dzn_unorm_round {
+   float max[MAX_RTS][4];
+};
+
+static bool
+dzn_unorm_round_init(struct dzn_unorm_round *r,
+                     const VkGraphicsPipelineCreateInfo *info,
+                     const VkFormat *color_fmts, uint32_t color_count)
+{
+   memset(r, 0, sizeof(*r));
+   if (!debug_get_bool_option("DZN_UNORM_ROUNDING", true))
+      return false;
+
+   const VkPipelineRasterizationStateCreateInfo *rast = info->pRasterizationState;
+   const VkPipelineColorBlendStateCreateInfo *blend =
+      rast && !rast->rasterizerDiscardEnable ? info->pColorBlendState : NULL;
+   const VkPipelineMultisampleStateCreateInfo *ms =
+      rast && !rast->rasterizerDiscardEnable ? info->pMultisampleState : NULL;
+   if (!blend || blend->logicOpEnable)
+      return false;
+
+   bool any = false;
+   for (uint32_t rt = 0; rt < MIN2(color_count, MAX_RTS); rt++) {
+      if (color_fmts[rt] == VK_FORMAT_UNDEFINED ||
+          rt >= blend->attachmentCount || blend->pAttachments[rt].blendEnable)
+         continue;
+
+      enum pipe_format pfmt = vk_format_to_pipe_format(color_fmts[rt]);
+      const struct util_format_description *desc = util_format_description(pfmt);
+      if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+          desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+         continue;
+
+      for (unsigned c = 0; c < 4; c++) {
+         unsigned swz = desc->swizzle[c];
+         if (swz >= 4)
+            continue;
+         const struct util_format_channel_description *ch = &desc->channel[swz];
+         if (ch->type != UTIL_FORMAT_TYPE_UNSIGNED || !ch->normalized || ch->size == 0 || ch->size > 16)
+            continue;
+         /* alpha to coverage reads attachment 0's alpha before the conversion */
+         if (rt == 0 && c == 3 && ms && ms->alphaToCoverageEnable)
+            continue;
+         r->max[rt][c] = (float)((1u << ch->size) - 1);
+         any = true;
+      }
+   }
+   return any;
+}
+
+static bool
+dzn_nir_round_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct dzn_unorm_round *r = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (deref->deref_type != nir_deref_type_var ||
+       !nir_deref_mode_is(deref, nir_var_shader_out))
+      return false;
+
+   nir_variable *var = deref->var;
+   if (var->data.location < FRAG_RESULT_DATA0 || var->data.index != 0)
+      return false;
+
+   unsigned rt = var->data.location - FRAG_RESULT_DATA0;
+   nir_def *val = intr->src[1].ssa;
+   if (rt >= MAX_RTS || val->bit_size != 32 ||
+       glsl_get_base_type(glsl_without_array(var->type)) != GLSL_TYPE_FLOAT)
+      return false;
+
+   const float *max = r->max[rt];
+   bool any = false;
+   for (unsigned c = 0; c < val->num_components; c++) {
+      unsigned comp = var->data.location_frac + c;
+      if (comp < 4 && max[comp] != 0)
+         any = true;
+   }
+   if (!any)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < val->num_components; c++) {
+      unsigned comp = var->data.location_frac + c;
+      nir_def *x = nir_channel(b, val, c);
+      if (comp < 4 && max[comp] != 0) {
+         x = nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, x), max[comp]));
+         x = nir_fmul_imm(b, x, 1.0 / max[comp]);
+      }
+      comps[c] = x;
+   }
+   nir_src_rewrite(&intr->src[1], nir_vec(b, comps, val->num_components));
+   return true;
+}
+
 static VkResult
 dzn_pipeline_get_nir_shader(struct dzn_device *device,
                             const struct dzn_pipeline_layout *layout,
@@ -989,7 +1096,8 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
                                       D3D12_PIPELINE_STATE_STREAM_DESC *out,
                                       D3D12_INPUT_ELEMENT_DESC *attribs,
                                       enum pipe_format *vi_conversions,
-                                      const VkGraphicsPipelineCreateInfo *info)
+                                      const VkGraphicsPipelineCreateInfo *info,
+                                      const struct dzn_unorm_round *unorm_round)
 {
    struct dzn_physical_device *pdev =
       container_of(device->vk.physical, struct dzn_physical_device, vk);
@@ -1097,6 +1205,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       _mesa_blake3_update(&pipeline_hash_ctx, &force_sample_rate_shading, sizeof(force_sample_rate_shading));
       _mesa_blake3_update(&pipeline_hash_ctx, &lower_view_index, sizeof(lower_view_index));
       _mesa_blake3_update(&pipeline_hash_ctx, &pipeline->use_gs_for_polygon_mode_point, sizeof(pipeline->use_gs_for_polygon_mode_point));
+      _mesa_blake3_update(&pipeline_hash_ctx, unorm_round, sizeof(*unorm_round));
 
       u_foreach_bit(stage, active_stage_mask) {
          const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *subgroup_size_info =
@@ -1220,6 +1329,11 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          NIR_PASS(_, pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir, dxil_nir_forward_front_face);
    }
 
+   if (active_stage_mask & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) {
+      NIR_PASS(_, pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir, nir_shader_intrinsics_pass,
+               dzn_nir_round_unorm_output, nir_metadata_control_flow, (void *)unorm_round);
+   }
+
    /* Third step: link those NIR shaders. We iterate in reverse order
     * so we can eliminate outputs that are never read by the next stage.
     */
@@ -1263,6 +1377,8 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          _mesa_blake3_update(&dxil_hash_ctx, stages[stage].link_hashes[0], sizeof(stages[stage].link_hashes[0]));
          _mesa_blake3_update(&dxil_hash_ctx, stages[stage].link_hashes[1], sizeof(stages[stage].link_hashes[1]));
          _mesa_blake3_update(&dxil_hash_ctx, bindings_hash, sizeof(bindings_hash));
+         if (stage == MESA_SHADER_FRAGMENT)
+            _mesa_blake3_update(&dxil_hash_ctx, unorm_round, sizeof(*unorm_round));
          _mesa_blake3_final(&dxil_hash_ctx, stages[stage].dxil_hash);
          dxil_hashes[stage] = stages[stage].dxil_hash;
 
@@ -2424,10 +2540,12 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
       pipeline->multiview.native_view_instancing = true;
    }
 
+   struct dzn_unorm_round unorm_round;
+   dzn_unorm_round_init(&unorm_round, pCreateInfo, color_fmts, color_count);
    ret = dzn_graphics_pipeline_compile_shaders(device, pipeline, pcache,
                                                layout, stream_desc,
                                                attribs, vi_conversions,
-                                               pCreateInfo);
+                                               pCreateInfo, &unorm_round);
    if (ret != VK_SUCCESS)
       goto out;
 

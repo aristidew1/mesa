@@ -610,6 +610,30 @@ dzn_meta_blit_destroy(struct dzn_device *device, struct dzn_meta_blit *blit)
    vk_free(&device->vk.alloc, blit);
 }
 
+/* x86sim: the bits of each channel of a UNORM blit destination whose channels all have as many, 0 for any other
+ * format (dzn_nir_blit_info::unorm_bits). DZN_UNORM_ROUNDING=false: 0. */
+static unsigned
+dzn_unorm_bits(DXGI_FORMAT fmt)
+{
+   if (!debug_get_bool_option("DZN_UNORM_ROUNDING", true))
+      return 0;
+   switch (fmt) {
+   case DXGI_FORMAT_R8_UNORM:
+   case DXGI_FORMAT_A8_UNORM:
+   case DXGI_FORMAT_R8G8_UNORM:
+   case DXGI_FORMAT_R8G8B8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8A8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+      return 8;
+   case DXGI_FORMAT_R16_UNORM:
+   case DXGI_FORMAT_R16G16_UNORM:
+   case DXGI_FORMAT_R16G16B16A16_UNORM:
+      return 16;
+   default:
+      return 0;
+   }
+}
+
 static struct dzn_meta_blit *
 dzn_meta_blit_create(struct dzn_device *device, const struct dzn_meta_blit_key *key)
 {
@@ -722,6 +746,7 @@ dzn_meta_blit_create(struct dzn_device *device, const struct dzn_meta_blit_key *
       .src_is_array = key->src_is_array,
       .resolve_mode = key->resolve_mode,
       .stencil_fallback = key->loc == FRAG_RESULT_STENCIL && key->stencil_bit != 0xf,
+      .unorm_bits = key->loc == FRAG_RESULT_DATA0 ? dzn_unorm_bits(key->out_format) : 0,
       .padding = 0,
    };
 

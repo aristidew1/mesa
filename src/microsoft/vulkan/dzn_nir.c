@@ -828,6 +828,13 @@ dzn_nir_blit_fs(const struct dzn_nir_blit_info *info)
       nir_def *fail = nir_ieq_imm(&b, nir_iand(&b, nir_channel(&b, res, 0), mask), 0);
       nir_discard_if(&b, fail);
    } else {
+      if (info->unorm_bits && info->out_type == GLSL_TYPE_FLOAT) {
+         /* x86sim: round to the destination's UNORM values here (see dzn_nir_blit_info::unorm_bits) */
+         float max = (float)((1u << info->unorm_bits) - 1);
+         b.fp_math_ctrl = nir_fp_exact;
+         res = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, res), max));
+         res = nir_fmul_imm(&b, res, 1.0 / max);
+      }
       nir_store_var(&b, out, nir_trim_vector(&b, res, out_comps), 0xf);
    }
 

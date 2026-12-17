@@ -30,6 +30,11 @@
 
 #include "dxil_spirv_nir.h"
 
+#include "util/rounding.h"
+#include "util/u_debug.h"
+
+DEBUG_GET_ONCE_BOOL_OPTION(dzn_unorm_rounding, "DZN_UNORM_ROUNDING", true)
+
 static void
 dzn_cmd_buffer_exec_transition_barriers(struct dzn_cmd_buffer *cmdbuf,
                                         D3D12_RESOURCE_BARRIER *barriers,
@@ -2223,6 +2228,28 @@ adjust_clear_color(struct dzn_physical_device *pdev,
                    VkFormat format, const VkClearColorValue *col)
 {
    VkClearColorValue out = *col;
+
+   /* x86sim: ClearRenderTargetView converts the colour to UNORM with the error Direct3D 12 allows, as render
+    * target writes do (dzn_unorm_round in dzn_pipeline.c): NVIDIA writes 0.5 as 127 where Vulkan's round to
+    * nearest, lavapipe and Apple give 128. The colour is rounded to the nearest representable value first. */
+   if (debug_get_option_dzn_unorm_rounding()) {
+      const struct util_format_description *desc =
+         util_format_description(vk_format_to_pipe_format(format));
+      if (desc && desc->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
+          desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB) {
+         for (unsigned c = 0; c < 4; c++) {
+            unsigned swz = desc->swizzle[c];
+            if (swz >= 4)
+               continue;
+            const struct util_format_channel_description *ch = &desc->channel[swz];
+            if (ch->type != UTIL_FORMAT_TYPE_UNSIGNED || !ch->normalized || ch->size == 0 || ch->size > 16)
+               continue;
+            float m = (float)((1u << ch->size) - 1);
+            float v = isnan(out.float32[c]) ? 0.0f : CLAMP(out.float32[c], 0.0f, 1.0f);
+            out.float32[c] = _mesa_roundevenf(v * m) / m;
+         }
+      }
+   }
 
    // D3D12 doesn't support bgra4, so we map it to rgba4 and swizzle things
    // manually where it matters, like here, in the clear path.
